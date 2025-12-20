@@ -4,156 +4,52 @@ import {
   LeaderboardRow,
   AddressData,
   EnhancedAddressAnalysis,
+  Fill,
+  Position,
 } from "@/lib/types";
 import { analyzeAddress, calculateEnhancedMetrics } from "@/lib/analyzer";
 import { generateAIAnalysis } from "@/lib/ai-analyzer";
-import { getCachedData, saveCachedData, CachedAddressData } from "@/lib/data-cache";
+import { getCachedData, getCachedDataAnyAge, saveCachedData, mergeFills, CacheableObject } from "@/lib/data-cache";
 
 const LEADERBOARD_URL =
   "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard";
 const HYPERLIQUID_API_URL = "https://api.hyperliquid.xyz/info";
 
 /**
- * Fetch historical fills using userFillsByTime endpoint
- * API supports up to 10000 most recent fills, 2000 per request
- * We split into 5 requests to get all available data
+ * Retry wrapper for API calls with exponential backoff
  */
-async function fetchHistoricalFills(
-  address: string,
-  days: number = 30
-): Promise<any[]> {
-  const allFills: any[] = [];
-  const endTime = Date.now();
-  const targetStartTime = endTime - days * 24 * 60 * 60 * 1000; // days ago in ms
+async function retryApiCall<T>(
+  fn: () => Promise<T>,
+  maxRetries: number = 3,
+  baseDelay: number = 1000
+): Promise<T> {
+  let lastError: unknown;
   
-  // API supports up to 10000 fills, 2000 per request
-  // Strategy: Use userFillsByTime with time windows
-  // Since the API returns the most recent 2000 fills in the time range,
-  // we need to use overlapping time windows and work backwards
-  const maxFills = 10000;
-  const fillsPerRequest = 2000;
-  const numRequests = Math.ceil(maxFills / fillsPerRequest); // 5 requests
-
-  console.log(`📥 Fetching fills using userFillsByTime (target: ${days} days, up to ${maxFills} fills)...`);
-  console.log(`   Target time range: ${new Date(targetStartTime).toISOString()} to ${new Date(endTime).toISOString()}`);
-
-  let currentEndTime = endTime;
-  let requestCount = 0;
-  // Start with a wide time window (90 days) to ensure we capture all data
-  const initialStartTime = endTime - 90 * 24 * 60 * 60 * 1000;
-
-  while (requestCount < numRequests && allFills.length < maxFills) {
-    requestCount++;
-    
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
     try {
-      // Use a wide startTime window, but move endTime backwards
-      // This ensures we get the most recent 2000 fills up to currentEndTime
-      const requestBody = {
-        type: "userFillsByTime",
-        user: address,
-        startTime: initialStartTime, // Always use wide window
-        endTime: currentEndTime, // Move backwards each iteration
-      };
-      
-      console.log(`  📡 Request ${requestCount}/${numRequests}: startTime=${new Date(initialStartTime).toISOString()}, endTime=${new Date(currentEndTime).toISOString()}`);
-
-      const response = await axios.post(
-        HYPERLIQUID_API_URL,
-        requestBody,
-        { timeout: 20000 }
-      );
-
-      const batchFills = Array.isArray(response.data) 
-        ? response.data 
-        : response.data?.data || [];
-
-      if (batchFills.length === 0) {
-        console.log(`  ⚠️ Batch ${requestCount}: No fills returned - may have reached end of available data`);
-        // If we got 0 fills, it might mean there's no data before currentEndTime
-        // Try a different approach: check if we can get data with a different time window
-        if (requestCount === 1) {
-          console.log(`  ⚠️ First request returned 0 fills - this address may not have enough trading history`);
-        }
-        break;
-      }
-
-      // Sort by time to find oldest
-      const sortedBatch = batchFills.sort((a: any, b: any) => a.time - b.time);
-      const oldestTime = sortedBatch[0].time;
-      const newestTime = sortedBatch[sortedBatch.length - 1].time;
-
-      console.log(`  ✅ Batch ${requestCount}: ${batchFills.length} fills (${new Date(oldestTime).toISOString()} to ${new Date(newestTime).toISOString()})`);
-
-      // Add fills to collection (avoid duplicates by checking both time and oid)
-      const existingKeys = new Set(allFills.map(f => `${f.time}_${f.oid}`));
-      const newFills = batchFills.filter((f: any) => !existingKeys.has(`${f.time}_${f.oid}`));
-      
-      console.log(`  → New fills: ${newFills.length}, Total: ${allFills.length + newFills.length}`);
-      
-      // If we're getting duplicates, the API may not support pagination
-      if (newFills.length === 0 && batchFills.length > 0) {
-        console.log(`  ⚠️ All fills are duplicates - API may not support pagination for this address`);
-        console.log(`  ⚠️ This address may only have ${allFills.length} fills available`);
-        break;
-      }
-      
-      allFills.push(...newFills);
-
-      // Check if we've reached target time
-      if (oldestTime < targetStartTime) {
-        console.log(`  ✅ Reached target start time (${days} days ago)`);
-        break;
-      }
-      
-      // If we got less than 2000 fills, we've reached the end
-      if (batchFills.length < fillsPerRequest) {
-        console.log(`  ✅ Reached end of available data (got ${batchFills.length} fills, less than ${fillsPerRequest})`);
-        break;
-      }
-      
-      // Also check if we've collected enough data
-      if (allFills.length >= maxFills) {
-        console.log(`  ✅ Reached max fills limit (${maxFills})`);
-        break;
-      }
-
-      // Move endTime back to oldest time we got (minus 1ms to avoid overlap)
-      // This ensures next request gets older data
-      const previousEndTime = currentEndTime;
-      currentEndTime = oldestTime - 1;
-      console.log(`  → Next endTime: ${new Date(currentEndTime).toISOString()} (moved back ${((previousEndTime - currentEndTime) / 1000 / 60).toFixed(1)} minutes)`);
-
-      // Small delay to avoid rate limiting
-      await new Promise(resolve => setTimeout(resolve, 200));
+      return await fn();
     } catch (error) {
-      console.error(`Error fetching batch ${requestCount}:`, error);
-      if (error && typeof error === 'object' && 'response' in error) {
-        const axiosError = error as { response?: { data?: unknown; status?: number } };
-        console.error(`  Response status: ${axiosError.response?.status}`);
-        if (axiosError.response?.data) {
-          const errorData = typeof axiosError.response.data === 'string' 
-            ? axiosError.response.data 
-            : JSON.stringify(axiosError.response.data);
-          console.error(`  Response data:`, errorData.substring(0, 200));
-        }
+      lastError = error;
+      
+      // Check if it's a retryable error
+      const isRetryable = 
+        (error && typeof error === "object" && "code" in error && 
+         (error.code === "ECONNRESET" || error.code === "ETIMEDOUT" || error.code === "ENOTFOUND")) ||
+        (error && typeof error === "object" && "response" in error &&
+         error.response && typeof error.response === "object" && "status" in error.response &&
+         typeof error.response.status === "number" && error.response.status >= 500);
+      
+      if (!isRetryable || attempt === maxRetries) {
+        throw error;
       }
-      break;
+      
+      const delay = baseDelay * Math.pow(2, attempt - 1);
+      console.log(`⚠️ API call failed (attempt ${attempt}/${maxRetries}), retrying in ${delay}ms...`);
+      await new Promise(resolve => setTimeout(resolve, delay));
     }
   }
-
-  // Sort all fills by time (newest first, matching API default)
-  allFills.sort((a, b) => b.time - a.time);
-
-  const oldestFill = allFills[allFills.length - 1];
-  const newestFill = allFills[0];
-  const actualDays = oldestFill && newestFill 
-    ? (newestFill.time - oldestFill.time) / (1000 * 60 * 60 * 24)
-    : 0;
-
-  console.log(`✅ Fetched ${allFills.length} total fills covering ${actualDays.toFixed(1)} days`);
-  console.log(`   Time range: ${oldestFill ? new Date(oldestFill.time).toISOString() : 'N/A'} to ${newestFill ? new Date(newestFill.time).toISOString() : 'N/A'}`);
-
-  return allFills;
+  
+  throw lastError;
 }
 
 export async function GET(
@@ -173,9 +69,11 @@ export async function GET(
 
     // Fetch leaderboard to find the address
     console.log("Fetching leaderboard...");
-    const leaderboardResponse = await axios.get(LEADERBOARD_URL, {
-      timeout: 10000,
-    });
+    const leaderboardResponse = await retryApiCall(() =>
+      axios.get(LEADERBOARD_URL, {
+        timeout: 20000, // Increased timeout
+      })
+    );
 
     let leaderboardRow = leaderboardResponse.data.leaderboardRows.find(
       (row: LeaderboardRow) =>
@@ -202,8 +100,9 @@ export async function GET(
     console.log("Found/created leaderboard row, checking cache...");
 
     // Check cache first (30 minute cache duration)
-    let fills: any[] = [];
-    let clearinghouseState: any = {};
+    let fills: Fill[] = [];
+    let clearinghouseState: CacheableObject = {};
+    const existingDataAnyAge = getCachedDataAnyAge(address);
     const cacheDurationMs = 30 * 60 * 1000; // 30 minutes
     const cachedData = getCachedData(address, cacheDurationMs);
     
@@ -211,45 +110,106 @@ export async function GET(
       fills = cachedData.fills || [];
       clearinghouseState = cachedData.clearinghouseState || {};
     } else {
-      console.log("📡 Fetching fresh data from API...");
+      console.log("📡 Fetching fresh data from API (single userFills)...");
       
-      // Fetch address trading data with pagination to get 1 month of data
-      fills = await fetchHistoricalFills(address, 30); // Get 30 days of data
-      
-      // Fetch user state (positions, margin summary)
-      const userStateResponse = await axios.post(
-        HYPERLIQUID_API_URL,
-        {
-          type: "clearinghouseState",
-          user: address,
-        },
-        { timeout: 15000 }
-      );
-      
-      // Extract clearinghouse state (direct object)
-      clearinghouseState = userStateResponse.data?.data || userStateResponse.data || {};
-      
-      // Save to cache
-      saveCachedData(address, fills, clearinghouseState, leaderboardRow);
+      try {
+        // Fetch latest fills once with retry
+        const fillsResponse = await retryApiCall(() =>
+          axios.post(
+            HYPERLIQUID_API_URL,
+            {
+              type: "userFills",
+              user: address,
+            },
+            { timeout: 30000 } // Increased timeout to 30s
+          )
+        );
+        const newFills = Array.isArray(fillsResponse.data)
+          ? fillsResponse.data
+          : fillsResponse.data?.data || [];
+        
+        // Fetch user state (positions, margin summary) with retry
+        const userStateResponse = await retryApiCall(() =>
+          axios.post(
+            HYPERLIQUID_API_URL,
+            {
+              type: "clearinghouseState",
+              user: address,
+            },
+            { timeout: 30000 } // Increased timeout to 30s
+          )
+        );
+        
+        // Extract clearinghouse state (direct object)
+        const latestClearinghouseState =
+          userStateResponse.data?.data || userStateResponse.data || {};
+        
+        // Merge new fills with any historical cached fills to keep older data
+        fills = mergeFills(existingDataAnyAge?.fills || [], newFills);
+        clearinghouseState =
+          Object.keys(latestClearinghouseState || {}).length > 0
+            ? latestClearinghouseState
+            : existingDataAnyAge?.clearinghouseState || {};
+        
+        // Save merged data to cache (keeps historical + latest)
+        saveCachedData(address, fills, clearinghouseState, leaderboardRow);
+      } catch (apiError) {
+        console.error("❌ Failed to fetch fresh data from API:", apiError);
+        
+        // Fallback to cached data (even if expired) if API fails
+        if (existingDataAnyAge) {
+          console.log("⚠️ Using cached data as fallback (API unavailable)");
+          fills = existingDataAnyAge.fills || [];
+          clearinghouseState = existingDataAnyAge.clearinghouseState || {};
+        } else {
+          // No cache available, throw error
+          throw new Error(
+            `Failed to fetch data from API and no cached data available: ${
+              apiError instanceof Error ? apiError.message : "Unknown error"
+            }`
+          );
+        }
+      }
     }
 
     // Extract positions from clearinghouseState
-    let positions: any[] = [];
+    let positions: Position[] = [];
     if (clearinghouseState?.assetPositions && Array.isArray(clearinghouseState.assetPositions)) {
       positions = clearinghouseState.assetPositions
-        .map((ap: any) => ap.position)
-        .filter((p: any) => p != null);
+        .map((ap: { position?: Position }) => ap.position)
+        .filter((p): p is Position => p != null);
     } else if (clearinghouseState?.positions && Array.isArray(clearinghouseState.positions)) {
-      positions = clearinghouseState.positions;
+      positions = clearinghouseState.positions as Position[];
     }
     
     console.log(`📊 Data summary: ${fills.length} fills, ${positions.length} positions`);
+
+    // Extract marginSummary with proper type checking
+    const marginSummary = clearinghouseState?.marginSummary;
+    const validMarginSummary = 
+      marginSummary &&
+      typeof marginSummary === "object" &&
+      "accountValue" in marginSummary &&
+      "totalMarginUsed" in marginSummary &&
+      "totalNtlPos" in marginSummary &&
+      "totalRawUsd" in marginSummary &&
+      typeof marginSummary.accountValue === "string" &&
+      typeof marginSummary.totalMarginUsed === "string" &&
+      typeof marginSummary.totalNtlPos === "string" &&
+      typeof marginSummary.totalRawUsd === "string"
+        ? {
+            accountValue: marginSummary.accountValue,
+            totalMarginUsed: marginSummary.totalMarginUsed,
+            totalNtlPos: marginSummary.totalNtlPos,
+            totalRawUsd: marginSummary.totalRawUsd,
+          }
+        : undefined;
 
     const addressData: AddressData = {
       fills: fills,
       positions: positions,
       user: {
-        marginSummary: clearinghouseState?.marginSummary || undefined,
+        marginSummary: validMarginSummary,
       },
     };
     
