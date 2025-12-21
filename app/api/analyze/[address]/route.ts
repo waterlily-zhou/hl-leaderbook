@@ -228,7 +228,7 @@ export async function GET(
     console.log("Generating AI analysis...");
     let aiAnalysis = null;
     try {
-      aiAnalysis = await generateAIAnalysis(address, analysis, enhancedMetrics);
+      aiAnalysis = await generateAIAnalysis(address, analysis, enhancedMetrics, fills);
       if (aiAnalysis) {
         console.log("AI analysis generated successfully");
       } else {
